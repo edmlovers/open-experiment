@@ -1,8 +1,10 @@
 # Spec: core feature flags (v1)
 
-Status: draft. First agreed in a design session on 2026-12-04, then refined in a grilling session the same day (decisions Q1–Q29, recorded inline below). Scope is now split into an **MVP** (milestone 1) and later milestones; sections marked _(after MVP)_ are design direction, not commitments for the MVP.
+Status: draft. First agreed in a design session on 2026-12-04, then refined in a grilling session the same day (decisions Q1–Q37, recorded inline below). Scope is now split into an **MVP** (milestone 1) and later milestones; sections marked _(after MVP)_ are design direction, not commitments for the MVP.
 
-`oe` is a placeholder name for the CLI and package. Keep it in one constant so it can be renamed after milestone 1.
+`oe` is a placeholder name for the CLI and package, kept until the end of the MVP. Keep it in one constant so it can be renamed.
+
+The core term is **flag**, for every value type, not only booleans. This matches OpenFeature, flagd, Flipt, GO Feature Flag, and LaunchDarkly. A flag's possible values are its **variants** (the OpenFeature evaluation result field is `variant`).
 
 See `user-guide.md` for the MVP from a user's point of view.
 
@@ -35,7 +37,8 @@ Developers define and operate flags. There is no non-technical user in v1.
 
 In:
 
-- `flags.yaml` format, `oe init`, `oe lint` (with `--json`), `oe generate` (with `--check`), `oe override`.
+- `flags.yaml` format and its JSON Schema, `oe init`, `oe lint` (with `--json`), `oe generate` (with `--check`), `oe eval`, `oe override`.
+- Boolean flags only, but in the variant model so other types can be added without format changes.
 - The evaluation engine and bucketing, `flagsFor()`, `withFlags()`, local overrides, the `onEvaluate` hook.
 - The conformance suite.
 
@@ -80,6 +83,7 @@ segments:
 
 flags:
   newCheckout:
+    type: boolean
     description: New checkout flow
     expires: 2027-03-01
     default: false
@@ -111,6 +115,16 @@ flags:
 - The app reads its environment from `OE_ENV`. A missing or undeclared value is an error at startup, never a silent fallback to defaults.
 - Preview and other ephemeral deployments reuse a declared environment (for example `OE_ENV=stg`).
 
+### Validation
+
+`flags.yaml` is validated in layers:
+
+1. **Editor**: the package ships `schema.json` (JSON Schema for the file's structure). `oe init` writes `# yaml-language-server: $schema=./node_modules/oe/schema.json` at the top of `flags.yaml`, so VS Code (YAML extension) and JetBrains autocomplete keys and flag structural errors while typing. A per-project schema that also knows declared attributes and enum values is a later option.
+2. **`oe lint`**: everything the schema cannot check (references, operator and literal types, unit rules, unsafe `prd` settings). Errors look like compiler output: `file:line:col`, a stable error code, the valid alternatives, and "Did you mean" suggestions for attribute, segment, environment, and key names. Lint never rewrites the file.
+3. **`oe generate`** runs lint first and refuses to write on errors; CI runs `oe generate --check` and `tsc`.
+
+YAML pitfalls: the file is parsed as YAML 1.2 (so `no`/`yes` are strings). A literal whose parsed type does not match the attribute type is a lint error with a fix hint, for example an `id` written as `007` ("quote it: \"007\""). Values are never coerced.
+
 ### Codegen
 
 - `codegen.out` sets where the generated file is written. Default: `src/flags.gen.ts`.
@@ -129,7 +143,24 @@ flags:
 
 ### Flags
 
-- Boolean only in v1. `default` is the value the code treats as safe.
+- `type` is required. Values follow OpenFeature: `boolean`, `string`, `number`, `object`. The MVP accepts only `boolean`; lint reports the others as not yet supported.
+- `default` is the value the code treats as safe.
+- Variants: a boolean flag's variants are implicitly `true` and `false`. Other types _(after MVP)_ declare named variants, use variant names in `default` and `serve`, and split with weights:
+
+  ```yaml
+  buttonColor:
+    type: string
+    variants: { red: "#FF0000", blue: "#0000FF" }
+    default: red
+    environments:
+      prd:
+        rules:
+          - when: { plan: pro }
+            serve: blue
+          - split: { red: 50, blue: 50 }
+  ```
+
+  In the MVP the keys `variants` and `split` are reserved and reported as not yet supported.
 - `unit` names the attribute a rollout buckets by. It must be an `id` attribute. It may be omitted only when the context declares exactly one `id` attribute; otherwise lint requires it.
 - `salt` is optional and defaults to the flag key. Set it only to keep buckets stable across a rename or to reshuffle users on purpose.
 - `expires`: when past, `oe lint` warns and never fails, so an expiry cannot block a hotfix deploy. _(after MVP)_ `oe doctor` reports it and exits non-zero only with `--strict`.
@@ -140,7 +171,7 @@ flags:
 
 - An ordered list per flag per environment. The first matching rule decides the value.
 - `when`: conditions joined by AND. For OR, write two rules. No nested groups.
-- A rule ends in `serve: true|false` or `rollout: <0–100>` (the percentage that gets `true`).
+- A rule ends in `serve: <value>` or, for boolean flags, `rollout: <0–100>` (the percentage that gets `true`; shorthand for a two-variant split).
 - No rule matches: the flag returns `default`.
 - A condition on an optional attribute that was not sent does not match.
 - A `rollout` rule whose `unit` value was not sent does not match; evaluation continues with the next rule.
@@ -162,13 +193,14 @@ Operators depend on the attribute type; a mismatch is a lint error.
 - A `rollout: p` rule is stored as the variant list `[{ value: true, weight: p × 100 }, { value: false, weight: 10000 − p × 100 }]`. A unit gets the first variant whose cumulative weight exceeds its position, so `rollout: 10` gives `true` to positions 0–999.
 - Raising a rollout from 10 to 25 keeps the original 10 percent in.
 - The per-flag salt keeps the same users from always landing in the early group.
-- The stored format and the hash are written for a weighted list of variants, with boolean as the two-variant case, so enum flags and experiments can be added later without reshuffling users.
+- The stored format and the hash are written for a weighted list of variants, with boolean as the two-variant case, so non-boolean flags and experiments can be added later without reshuffling users.
 
 ## Engine
 
 - Written in-house, with zero dependencies. The rule language is small enough that JsonLogic or another general engine would add translation without removing work, and the exact semantics (missing optional attributes, rollout units) must be ours.
 - The generated file contains **types plus the rules as data**; one shared interpreter evaluates them. Rules are not compiled to `if` statements. The same interpreter will evaluate server overrides later, so repo rules and overrides cannot diverge.
-- Each evaluation produces a `reason` using OpenFeature's vocabulary: `STATIC`, `TARGETING_MATCH`, `SPLIT`, `DEFAULT`, `ERROR`.
+- Each evaluation produces `{ value, variant, reason, ruleIndex }`. `reason` uses OpenFeature's vocabulary: `STATIC`, `TARGETING_MATCH`, `SPLIT`, `DEFAULT`, `ERROR`. For boolean flags `variant` is `"true"` or `"false"`.
+- The engine can also return a step-by-step trace of which rules and conditions matched, used by `oe eval`.
 
 ### Conformance suite
 
@@ -195,8 +227,20 @@ if (flags.newCheckout) { ... }
 - The generated file contains the rules for every environment; the app selects one at startup from `OE_ENV`. One build runs everywhere.
 - The generated file is committed. CI runs `oe generate --check`.
 - Evaluation runs on a Node.js server with no network call on the request path. Values are passed to the client as props or in the response; there is no browser SDK that loads rules.
-- `onEvaluate(fn)` is exported from the generated file. It registers an optional synchronous hook receiving `{ flag, value, reason, ruleIndex, env }`, for logging or OpenTelemetry, and later for exposure logging.
+- `onEvaluate(fn)` is exported from the generated file. It registers an optional synchronous hook receiving `{ flag, value, variant, reason, ruleIndex, env }`, for logging or OpenTelemetry, and later for exposure logging.
 - _(after MVP)_ With a server configured, the SDK additionally receives overrides (streaming, falling back to polling) and applies them over the generated rules. If the server is unreachable, the app runs on the generated rules plus the last overrides it received.
+
+### Explaining an evaluation
+
+```bash
+$ oe eval newCheckout --env prd --context '{"userId":"u_1","plan":"pro"}'
+newCheckout = true   (reason: SPLIT, rule #3)
+  rule #1 segment internal        ✗ email not sent
+  rule #2 userId in [u_42, u_77]  ✗
+  rule #3 plan = pro              ✓ bucket 731 < 1000 → true
+```
+
+`oe eval` evaluates from `flags.yaml` directly (no generate needed), validates the context against the declared attributes, and supports `--json`. It catches rules that are valid but do not do what the author meant.
 
 ### Testing and local development
 
@@ -249,7 +293,7 @@ It stores, per environment: the pushed schema, the overrides, and an audit log. 
 
 ## Coding agents
 
-- MVP: `oe lint --json` returns machine-readable errors. _(after MVP)_ every command supports `--json`, and commands that change state support `--dry-run` and print a diff.
+- MVP: `oe lint --json` and `oe eval --json` return machine-readable output. _(after MVP)_ every command supports `--json`, and commands that change state support `--dry-run` and print a diff.
 - The repo ships a skill file describing how to add, ramp, and retire a flag.
 - The whole loop (edit YAML, lint, generate, typecheck, test) runs offline.
 
@@ -258,7 +302,7 @@ It stores, per environment: the pushed schema, the overrides, and an audit log. 
 | Group | MVP | After MVP |
 |---|---|---|
 | Setup | `init` | `dev` |
-| Code | `lint`, `generate`, `override` | `doctor`, `retire`, `cookie` |
+| Code | `lint`, `generate`, `eval`, `override` | `doctor`, `retire`, `cookie`, `flag add` |
 | Server | | `push`, `status`, `kill`, `rollout`, `state apply`, `state pull`, `override clear`, `log` |
 
 ## Repository layout
@@ -294,7 +338,7 @@ examples/
 
 - Web UI.
 - Experiments: exposure logging, events, metrics, statistics.
-- Enum and JSON flags.
+- Non-boolean flags (`string`, `number`, `object` via variants); the format is ready for them.
 - A browser SDK that evaluates rules.
 - Edge runtimes and Bun as app runtimes.
 - OFREP on the server.
