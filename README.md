@@ -51,6 +51,7 @@ context:
 
 flags:
   newCheckout:
+    type: boolean
     description: New checkout flow
     expires: 2027-03-01
     default: false
@@ -97,7 +98,8 @@ await withFlags({ newCheckout: true }, async () => {
 
 - **One file is the source of truth:** flags, typed context attributes, segments, and per-environment rules.
 - **Typed end to end:** flag names and context attributes are checked by the TypeScript compiler.
-- **Lint:** `oe lint` rejects unknown attributes, operators that don't fit an attribute's type, bad rollouts, and unsafe production settings. `--json` output is available for coding agents.
+- **Validation:** a bundled JSON Schema gives editor autocomplete and errors while typing. `oe lint` rejects unknown attributes, operators that don't fit an attribute's type, bad rollouts, and unsafe production settings. `--json` output is available for coding agents.
+- **Explain:** `oe eval` shows rule by rule why a flag has its value for a given context.
 - **Stable percentage rollouts:** raising a rollout from 10% to 25% keeps the first 10% in.
 - **Testing and local development:** scoped `withFlags()` for tests and `oe override` for your machine.
 - **Zero-dependency runtime:** the code that runs in your app has no dependencies, and a conformance suite pins its behaviour.

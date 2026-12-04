@@ -11,8 +11,9 @@ In `packages/core`, the interpreter that evaluates one boolean flag for one envi
 
 ## Design
 
-- Define the **normalized definition** type in `core`: environments, context attribute types, segments, and per flag `default`, `unit`, `salt`, and per-environment ordered rules. Rollout rules are stored as variant lists (see spec "Bucketing"). This is the data `schema` (issue 04) produces and `codegen` (issue 05) embeds. `core` never parses YAML.
-- `evaluate(definition, env, flagKey, context) → { value, reason, ruleIndex }`.
+- Define the **normalized definition** type in `core`: environments, context attribute types, segments, and per flag `type`, variants (implicit `true`/`false` for boolean), `default`, `unit`, `salt`, and per-environment ordered rules. Model rules over variants so non-boolean types can be added later without changing the shape. Rollout rules are stored as variant lists (see spec "Bucketing"). This is the data `schema` (issue 04) produces and `codegen` (issue 05) embeds. `core` never parses YAML.
+- `evaluate(definition, env, flagKey, context) → { value, variant, reason, ruleIndex }`.
+- `explain(definition, env, flagKey, context)` returns the same result plus a per-rule, per-condition trace (matched or not, and why: e.g. attribute not sent, bucket position vs threshold). Used by `oe eval` (issue 09).
 - Reasons: `STATIC` (rule without `when` served), `TARGETING_MATCH` (rule with `when` served), `SPLIT` (rollout decided), `DEFAULT` (no rule matched or no env block), `ERROR`.
 
 ## Acceptance criteria
