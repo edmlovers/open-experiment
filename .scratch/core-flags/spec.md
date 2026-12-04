@@ -1,8 +1,10 @@
 # Spec: core feature flags (v1)
 
-Status: draft, agreed in a design session on 2026-12-04. Items under "Assumed defaults" were proposed and not objected to, but never explicitly confirmed.
+Status: draft. First agreed in a design session on 2026-12-04, then refined in a grilling session the same day (decisions Q1–Q29, recorded inline below). Scope is now split into an **MVP** (milestone 1) and later milestones; sections marked _(after MVP)_ are design direction, not commitments for the MVP.
 
 `oe` is a placeholder name for the CLI and package. Keep it in one constant so it can be renamed after milestone 1.
+
+See `user-guide.md` for the MVP from a user's point of view.
 
 ## Problem
 
@@ -23,11 +25,23 @@ An open-source (MIT), TypeScript-first feature-flag tool focused on developer ex
 - Mistakes in keys, attributes, or rules are compile-time or lint-time errors.
 - Fully operable from a CLI, by a developer or by a coding agent.
 
-Success after six months: the author runs it in production, and a few outside teams use it.
+Success after six months: the author runs it in production on a Node.js server, and a few outside teams use it.
 
 ## Users
 
 Developers define and operate flags. There is no non-technical user in v1.
+
+## MVP scope (milestone 1)
+
+In:
+
+- `flags.yaml` format, `oe init`, `oe lint` (with `--json`), `oe generate` (with `--check`), `oe override`.
+- The evaluation engine and bucketing, `flagsFor()`, `withFlags()`, local overrides, the `onEvaluate` hook.
+- The conformance suite.
+
+Runtime: **Node.js server only**, Node ≥ 22, ESM-only package. No edge, no Bun.
+
+Out of the MVP (moved later): cookie overrides, `--watch` and `oe dev`, `--json`/`--dry-run` on every command, the server, `doctor`, `retire`, the OpenFeature provider, edge runtimes.
 
 ## Model
 
@@ -38,21 +52,28 @@ effective value = server override (if any), otherwise the config in the repo
 ```
 
 - `flags.yaml` in the repo holds the schema and the rules for every environment.
-- `oe generate` turns it into static TypeScript that evaluates flags in-process.
-- Without a server, that is the whole system: changing a flag is a commit and a deploy.
-- With a server, `oe push` sends the YAML up so the server knows the schema, and operators can override a flag at runtime without deploying. The override is temporary state; `oe state pull` writes it back to `flags.yaml` so the repo records the final decision.
+- `oe generate` turns it into TypeScript that evaluates flags in-process.
+- Without a server, that is the whole system: changing a flag is a commit and a deploy. This is the MVP.
+- _(after MVP)_ With a server, `oe push` sends the YAML up so the server knows the schema, and operators can override a flag at runtime without deploying. The override is temporary state; `oe state pull` writes it back to `flags.yaml` so the repo records the final decision.
 
 The YAML never lives on the server as the primary copy, and nothing is pulled from the server at build time. Builds are reproducible from the commit alone.
 
 ## `flags.yaml`
 
 ```yaml
-environments: [dev, stg, prd]
+environments:
+  dev: { localOverrides: true }
+  stg: {}
+  prd: {}
+
+codegen:
+  out: src/flags.gen.ts
 
 context:
-  userId: { type: id }
-  plan:   { type: enum, values: [free, pro] }
-  email:  { type: string, optional: true }
+  userId:   { type: id }
+  plan:     { type: enum, values: [free, pro] }
+  email:    { type: string, optional: true }
+  signupAt: { type: date, optional: true }
 
 segments:
   internal: { email: { endsWith: "@company.com" } }
@@ -62,6 +83,7 @@ flags:
     description: New checkout flow
     expires: 2027-03-01
     default: false
+    unit: userId
     environments:
       stg:
         rules:
@@ -70,24 +92,49 @@ flags:
         rules:
           - when: { segment: internal }
             serve: true
+          - when: { userId: { in: [u_42, u_77] } }
+            serve: true
           - when: { plan: pro }
             rollout: 10
 ```
 
 ### Environments
 
-- A user-declared list. `oe init` writes `dev`, `stg`, `prd`.
-- `oe lint` rejects an environment name under a flag that is not in the list.
+- A user-declared map from name to capabilities. `oe init` writes `dev`, `stg`, `prd`.
+- Capabilities, all off by default:
+  - `localOverrides`: the SDK honours `.oe/overrides.json`. `oe init` turns it on for `dev` only.
+  - `cookieOverrides` _(after MVP)_.
+- `oe lint` **fails** if `prd` enables `localOverrides`. At runtime the SDK also refuses to read the overrides file in an environment that does not enable it.
+- `oe lint` rejects an environment name under a flag that is not in the map.
 - A flag with no block for an environment returns its `default` there.
-- `dev` is an ordinary environment, not a special case.
+- `dev` is an ordinary environment, not a special case; only its capabilities differ.
 - The app reads its environment from `OE_ENV`. A missing or undeclared value is an error at startup, never a silent fallback to defaults.
-- Preview and other ephemeral deployments reuse a declared environment (for example `OE_ENV=stg`). The server does not create environments dynamically.
+- Preview and other ephemeral deployments reuse a declared environment (for example `OE_ENV=stg`).
+
+### Codegen
+
+- `codegen.out` sets where the generated file is written. Default: `src/flags.gen.ts`.
+- The MVP emits `.ts` only. Emitting `.js` + `.d.ts` is a possible later option.
+
+### Context attributes
+
+| Type | TypeScript type | YAML literal |
+|---|---|---|
+| `id` | `string` | string |
+| `enum` | union of `values` | one of `values` |
+| `string` | `string` | string |
+| `number` | `number` (finite; lint rejects NaN) | number |
+| `date` | `Date` | ISO 8601, compared in UTC |
+| `boolean` | `boolean` | `true` / `false` |
 
 ### Flags
 
 - Boolean only in v1. `default` is the value the code treats as safe.
-- `expires` feeds `oe doctor`.
+- `unit` names the attribute a rollout buckets by. It must be an `id` attribute. It may be omitted only when the context declares exactly one `id` attribute; otherwise lint requires it.
+- `salt` is optional and defaults to the flag key. Set it only to keep buckets stable across a rename or to reshuffle users on purpose.
+- `expires`: when past, `oe lint` warns and never fails, so an expiry cannot block a hotfix deploy. _(after MVP)_ `oe doctor` reports it and exits non-zero only with `--strict`.
 - The keys `events` and `experiments` are reserved; `oe lint` reports them as not yet supported.
+- _(after MVP)_ A top-level `retired:` list holds tombstones; see Flag cleanup.
 
 ### Rules
 
@@ -96,7 +143,9 @@ flags:
 - A rule ends in `serve: true|false` or `rollout: <0–100>` (the percentage that gets `true`).
 - No rule matches: the flag returns `default`.
 - A condition on an optional attribute that was not sent does not match.
+- A `rollout` rule whose `unit` value was not sent does not match; evaluation continues with the next rule.
 - `segment: <name>` refers to a named condition set declared under `segments`.
+- Targeting specific units needs no extra syntax: `userId: { in: [...] }`. Long lists belong in a segment.
 
 Operators depend on the attribute type; a mismatch is a lint error.
 
@@ -109,16 +158,31 @@ Operators depend on the attribute type; a mismatch is a lint error.
 
 ### Bucketing
 
-- A unit's position is `hash(flag key + per-flag salt + unit value)` mapped to 0–9999.
+- A unit's position is `murmur3_x86_32("<flag key>:<salt>:<unit value>", seed 0) % 10000` over the UTF-8 bytes, giving 0–9999. The hash is implemented in pure TypeScript and pinned by test vectors.
+- A `rollout: p` rule is stored as the variant list `[{ value: true, weight: p × 100 }, { value: false, weight: 10000 − p × 100 }]`. A unit gets the first variant whose cumulative weight exceeds its position, so `rollout: 10` gives `true` to positions 0–999.
 - Raising a rollout from 10 to 25 keeps the original 10 percent in.
-- A per-flag salt keeps the same users from always landing in the early group.
+- The per-flag salt keeps the same users from always landing in the early group.
 - The stored format and the hash are written for a weighted list of variants, with boolean as the two-variant case, so enum flags and experiments can be added later without reshuffling users.
+
+## Engine
+
+- Written in-house, with zero dependencies. The rule language is small enough that JsonLogic or another general engine would add translation without removing work, and the exact semantics (missing optional attributes, rollout units) must be ours.
+- The generated file contains **types plus the rules as data**; one shared interpreter evaluates them. Rules are not compiled to `if` statements. The same interpreter will evaluate server overrides later, so repo rules and overrides cannot diverge.
+- Each evaluation produces a `reason` using OpenFeature's vocabulary: `STATIC`, `TARGETING_MATCH`, `SPLIT`, `DEFAULT`, `ERROR`.
+
+### Conformance suite
+
+- `conformance/*.yaml` at the repo root. Each file holds a `flags.yaml` fragment and a list of cases `{ env, context, expect: { value, reason } }`, including bucketing cases (for example, a 10 → 25 ramp keeps the first group).
+- Unversioned in the MVP. The TypeScript engine must pass all of it; a future generator for another language runs the same suite.
 
 ## Generated code and SDK
 
 ```bash
-oe generate          # flags.yaml -> src/flags.gen.ts; --watch for development
+oe generate          # flags.yaml -> src/flags.gen.ts
+oe generate --check  # CI: fail if flags.gen.ts does not match flags.yaml
 ```
+
+There is no `--watch` in the MVP; rerun `oe generate` after editing `flags.yaml`.
 
 ```ts
 import { flagsFor } from "./flags.gen";
@@ -127,27 +191,37 @@ const flags = flagsFor({ userId, plan });   // wrong or missing attribute: compi
 if (flags.newCheckout) { ... }
 ```
 
-- The generated file is static code containing the rules for every environment; the app selects one at startup. One build runs everywhere.
-- The generated file is committed. CI fails if it does not match `flags.yaml`.
-- Evaluation runs on the server side (Node and edge runtimes) with no network call on the request path. Values are passed to the client as props; there is no browser SDK that loads rules.
-- With a server configured, the SDK additionally receives overrides (streaming, falling back to polling) and applies them over the generated rules. If the server is unreachable, the app runs on the generated rules plus the last overrides it received.
+- `flagsFor()` is the primary API: typed, synchronous, in-process, framework-agnostic.
+- The generated file contains the rules for every environment; the app selects one at startup from `OE_ENV`. One build runs everywhere.
+- The generated file is committed. CI runs `oe generate --check`.
+- Evaluation runs on a Node.js server with no network call on the request path. Values are passed to the client as props or in the response; there is no browser SDK that loads rules.
+- `onEvaluate(fn)` is exported from the generated file. It registers an optional synchronous hook receiving `{ flag, value, reason, ruleIndex, env }`, for logging or OpenTelemetry, and later for exposure logging.
+- _(after MVP)_ With a server configured, the SDK additionally receives overrides (streaming, falling back to polling) and applies them over the generated rules. If the server is unreachable, the app runs on the generated rules plus the last overrides it received.
 
 ### Testing and local development
 
-- `withFlags({ newCheckout: true }, fn)` forces values in unit tests, with no network.
-- `oe override <flag>=<value>` forces a value on one developer's machine.
-- A signed cookie forces values in end-to-end tests and previews.
+- `withFlags({ newCheckout: true }, fn)` forces values in unit tests, with no network. It is scoped with `AsyncLocalStorage`, so parallel tests do not leak into each other. Keys and values are typed.
+- `oe override <flag>=<value>` writes to `.oe/overrides.json` (gitignored); `oe override --clear <flag>` removes the entry. The SDK reads the file **once at startup**, so the app must restart to pick up a change. Running the app with `node --watch` or `tsx watch` covering `.oe/` makes that automatic.
+- _(after MVP)_ A signed cookie forces values in end-to-end tests and previews. The secret comes from `OE_COOKIE_SECRET`; startup fails if an environment enables `cookieOverrides` and the secret is unset. `oe cookie <flag>=<value>` mints a cookie.
 
-## Server (optional)
+## OpenFeature
 
-A single binary (TypeScript compiled with Bun) backed by Postgres. Postgres is the only supported database. The server has no web UI in v1.
+- OpenFeature's API uses string keys and an untyped context, which is exactly what this tool removes, so it is not the primary API.
+- The MVP only keeps the door open: the context must map onto OpenFeature's `EvaluationContext`, and `reason` uses the same vocabulary.
+- _(after MVP, milestone 2 or 3)_ An `oe/openfeature` provider wraps the same engine. It validates the context at runtime and returns `reason: ERROR` with OpenFeature's standard error codes (`INVALID_CONTEXT`, `FLAG_NOT_FOUND`) and calls `onEvaluate`. Only `flagsFor()` gives full type safety.
+- _(on demand)_ A typed codegen target over an OpenFeature client (`codegen.target: openfeature`).
+- Not adopted: flagd's flag format (no typed attribute schema; JsonLogic is hard to review). A later `oe export --flagd` stays possible.
 
-It stores, per environment: the pushed schema, the overrides, and an audit log.
+## Server _(after MVP)_
+
+A single binary (TypeScript compiled with Bun) backed by Postgres. Postgres is the only supported database. The server has no web UI in v1. It must run the same engine as the SDK, which keeps OFREP possible later (not in v1).
+
+It stores, per environment: the pushed schema, the overrides, and an audit log. Each environment keeps its own pushed schema, because staging usually runs newer code than production.
 
 ### Schema sync
 
-- `oe push --env <env>` runs in CI before the deploy step and sends `flags.yaml`.
-- Push only adds. A flag absent from the file is not deleted; removal goes through `oe retire` in two steps (retire, then removal on a later push). This keeps branches from deleting each other's flags and makes rollbacks harmless.
+- `oe push --env <env>` runs in CI before the deploy step and sends `flags.yaml`. Push is the only way schema reaches the server; there is no auto-registration.
+- Push only adds. A flag absent from the file is not deleted; removal goes through `retired:` tombstones (see Flag cleanup). This keeps branches from deleting each other's flags and makes rollbacks harmless.
 - The server rejects a push that would break an active override (for example, removing an attribute that an override's rule uses). A rejected push fails the pipeline.
 - Push warns when the change touches a flag that is currently overridden, because the change has no effect until the override is cleared.
 - An app never depends on push having happened: a flag the server does not know evaluates from the generated rules.
@@ -155,7 +229,7 @@ It stores, per environment: the pushed schema, the overrides, and an audit log.
 ### Overrides
 
 - An override replaces the whole configuration of one flag in one environment. Fields are not merged.
-- `oe kill <flag>` forces the flag to its `default`. `oe rollout <flag> <pct>` and `oe state apply <file>` set other overrides. Changes reach connected SDKs within seconds.
+- `oe kill <flag>` forces the flag to its `default`. `oe rollout <flag> <pct>` and `oe state apply <file>` set other overrides. Changes reach connected SDKs within seconds, by streaming with a polling fallback.
 - Each write carries the version of the state it was based on; a stale write is rejected.
 - `oe status` lists overridden flags, how they differ from the repo, who set them, and when. Its table output must be readable by a person, since there is no UI.
 - `oe state pull` writes active overrides into `flags.yaml` for a pull request. `oe override clear <flag>` returns the flag to the repo's configuration.
@@ -166,30 +240,54 @@ It stores, per environment: the pushed schema, the overrides, and an audit log.
 - Token only, no user accounts. Each environment has an SDK token (read overrides) and an admin token (push, set overrides).
 - Tokens can be named after their holder so the audit log identifies who acted.
 
-## Flag cleanup
+## Flag cleanup _(after MVP)_
 
 - `oe doctor` reports expired flags, flags at 100 percent for a long time, flags declared but unused, and differences between the repo and the server.
-- `oe retire <flag> --as <value>` removes the flag from `flags.yaml` and regenerates; the compiler then reports every remaining use.
+- `oe retire <flag> --as <value>` removes the flag from `flags`, adds a permanent tombstone `{ key, value }` to the top-level `retired:` list, and regenerates; the compiler then reports every remaining use.
+- Pushing a tombstone marks the flag retired on the server. A push from an old branch that still declares the flag is rejected.
+- `oe lint` fails if a key is in both `flags` and `retired` (this catches bad merges). Retired keys are never reused.
 
 ## Coding agents
 
-- Every command supports `--json` and returns machine-readable errors.
-- Commands that change state support `--dry-run` and print a diff.
+- MVP: `oe lint --json` returns machine-readable errors. _(after MVP)_ every command supports `--json`, and commands that change state support `--dry-run` and print a diff.
 - The repo ships a skill file describing how to add, ramp, and retire a flag.
 - The whole loop (edit YAML, lint, generate, typecheck, test) runs offline.
 
 ## Commands
 
-| Group | Commands |
-|---|---|
-| Setup | `init`, `dev` |
-| Code | `lint`, `generate`, `doctor`, `retire`, `override` |
-| Server | `push`, `status`, `kill`, `rollout`, `state apply`, `state pull`, `override clear`, `log` |
+| Group | MVP | After MVP |
+|---|---|---|
+| Setup | `init` | `dev` |
+| Code | `lint`, `generate`, `override` | `doctor`, `retire`, `cookie` |
+| Server | | `push`, `status`, `kill`, `rollout`, `state apply`, `state pull`, `override clear`, `log` |
+
+## Repository layout
+
+A pnpm workspace. Users install a single npm package.
+
+```
+pnpm-workspace.yaml
+packages/
+  core/      # engine + bucketing; zero dependencies          (private)
+  schema/    # parse + validate flags.yaml, lint rules         (private)
+  codegen/   # flags.yaml -> flags.gen.ts                      (private)
+  cli/       # init / lint / generate / override               (private)
+  oe/        # the only published package: bundles the others,
+             #   exposes `bin: oe` and the `oe/runtime` entry
+conformance/ # *.yaml cases, run against packages/core
+examples/
+  node-app/  # dogfooding Node app, linked with workspace:*
+```
+
+- Internal packages are `private: true` and depend on each other with `workspace:*`.
+- `packages/oe` is bundled with tsdown. The `oe/runtime` bundle contains only `core`: no YAML parser or CLI code reaches the app. `core` can be published on its own later by dropping `private`.
+- Tests use Vitest.
+- Node ≥ 22, ESM-only (Node 22.12+ can `require()` ESM, so CommonJS apps still work).
 
 ## Milestones
 
-1. `flags.yaml` format, `lint`, `generate`, the evaluation core, the SDK, `withFlags`, local and cookie overrides. Usable with no server.
-2. Server on Postgres: `push`, overrides, `status`, `state pull`, `override clear`, `log`, tokens.
+1. **MVP**: everything under "MVP scope" above. Usable with no server on Node.js.
+2. Server on Postgres: `push`, overrides, `status`, `state pull`, `override clear`, `log`, tokens. Cookie overrides. OpenFeature provider (or in 3).
 3. `doctor` and `retire`.
 
 ## Out of scope for v1
@@ -198,24 +296,19 @@ It stores, per environment: the pushed schema, the overrides, and an audit log.
 - Experiments: exposure logging, events, metrics, statistics.
 - Enum and JSON flags.
 - A browser SDK that evaluates rules.
-- Languages other than TypeScript. The YAML format and generator should allow adding another language as one more generator.
+- Edge runtimes and Bun as app runtimes.
+- OFREP on the server.
+- Languages other than TypeScript. The YAML format, engine, and conformance suite should allow adding another language as one more generator.
 - Approvals, roles, SSO, multi-tenancy.
 - Nested AND/OR condition groups.
 
-## Assumed defaults
+## Open details
 
-Proposed during the session and not objected to, but not explicitly confirmed:
+For after the MVP:
 
-- One monorepo with internal packages; users install a single npm package.
-- In `oe dev`, the SDK may register the schema automatically; `stg` and `prd` accept schema only through `oe push`.
-- Each environment keeps its own pushed schema, because staging usually runs newer code than production.
-- Overrides arrive by streaming with a polling fallback.
-
-## Open details for milestone 1
-
-- Which attribute a `rollout` buckets by when the context has more than one `id` attribute (a per-flag `unit` key is the likely answer).
-- Whether `flags.yaml` supports forcing a value for specific unit ids, or whether that is left to an app-computed boolean attribute.
-- Where the generated file is written by default and how that is configured.
+- How OpenFeature's single `targetingKey` maps to per-flag `unit` attributes in the provider.
+- Retiring a flag that has an active override: reject the tombstone push, or clear the override.
+- The server in general: Postgres schema, token rotation, audit log contents, the UX of a rejected stale write.
 - Whether `oe dev` can use an embedded Postgres (PGlite) so local use of the server needs no database install. Not yet verified with Bun.
 
 ## Background
